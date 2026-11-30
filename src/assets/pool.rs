@@ -15,6 +15,7 @@ use crate::assets::{
 
 type Job = Box<dyn FnOnce() + Send>;
 
+#[derive(Clone)]
 pub(super) struct Pool {
     io_tx: Sender<Job>,
     p_txs: [Sender<Job>; Priority::PRIORITY_COUNT],
