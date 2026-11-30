@@ -66,65 +66,17 @@ impl Registry {
     }
 
     pub fn load<A: Asset, D: Descriptor>(
-        &mut self,
-        mut desc: D,
+        &self,
+        desc: D,
         priority: Priority,
     ) -> Result<Handle<A>, LoadError> {
-        let key = (TypeId::of::<A>(), TypeId::of::<D>());
-        let loader = self
-            .shared
-            .loaders
-            .get(&key)
-            .ok_or(LoadError::UnhandledAsset {
-                asset: type_name::<A>(),
-                desc: type_name::<D>(),
-            })?
-            .clone();
+        self.shared.load(desc, priority)
+    }
 
-        let label = desc.label();
-        let data = desc.take_external();
-        let label = label.or_else(|| match &data {
-            Some(AssetData::Path(p)) => Some(AssetLabel::from(p.to_string())),
-            _ => None,
-        });
-
-        let route = Route::resolve(data, &self.shared.readers)?;
-
-        let t = self
-            .shared
-            .allocators
-            .get::<A>()
-            .unwrap_or_else(|| panic!("no allocator for {}", type_name::<A>()))
-            .alloc();
-
-        let key = Key::new(t.id, t.generation);
-        let handle = Handle(Arc::new(Guard::new(
-            TypeId::of::<A>(),
-            key,
-            self.shared.ftx.clone(),
-        )));
-
-        let label = label.unwrap_or_else(|| {
-            let key = handle.key();
-            AssetLabel::from(format!(
-                "{}#{}.{}",
-                type_name::<A>(),
-                key.id,
-                key.generation,
-            ))
-        });
-
-        let submit = self.get_submit_fn(handle.key(), label.clone());
-        let job = LoadJob {
-            desc: Box::new(desc),
-            label,
-            loader,
-            submit,
-        };
-
-        self.shared.pool.submit(route, job, priority);
-
-        Ok(handle)
+    pub fn requester(&self) -> Requester {
+        Requester {
+            shared: self.shared.clone(),
+        }
     }
 
     pub fn status<A: Asset>(
@@ -189,15 +141,107 @@ impl Registry {
             (queued.apply)(store.as_mut())
         }
     }
+}
 
-    // ------------------------------------------------------------------------
+type ApplyFn = Box<dyn FnOnce(&mut dyn ErasedStore) + Send>;
+
+struct QueuedAsset {
+    apply: ApplyFn,
+    type_id: TypeId,
+    type_name: &'static str,
+}
+
+#[derive(Clone)]
+pub struct Requester {
+    shared: Arc<Shared>,
+}
+
+impl Requester {
+    pub fn load<A: Asset, D: Descriptor>(
+        &mut self,
+        desc: D,
+        priority: Priority,
+    ) -> Result<Handle<A>, LoadError> {
+        self.shared.load(desc, priority)
+    }
+}
+
+struct Shared {
+    allocators: Allocators,
+    ftx: Sender<Freed>,
+    loaders: HashMap<(TypeId, TypeId), Arc<dyn ErasedLoader>>,
+    pool: Pool,
+    qtx: Sender<QueuedAsset>,
+    readers: Readers,
+}
+
+impl Shared {
+    fn load<A: Asset, D: Descriptor>(
+        &self,
+        mut desc: D,
+        priority: Priority,
+    ) -> Result<Handle<A>, LoadError> {
+        let key = (TypeId::of::<A>(), TypeId::of::<D>());
+        let loader = self
+            .loaders
+            .get(&key)
+            .ok_or(LoadError::UnhandledAsset {
+                asset: type_name::<A>(),
+                desc: type_name::<D>(),
+            })?
+            .clone();
+
+        let label = desc.label();
+        let data = desc.take_external();
+        let label = label.or_else(|| match &data {
+            Some(AssetData::Path(p)) => Some(AssetLabel::from(p.to_string())),
+            _ => None,
+        });
+
+        let route = Route::resolve(data, &self.readers)?;
+
+        let t = self
+            .allocators
+            .get::<A>()
+            .unwrap_or_else(|| panic!("no allocator for {}", type_name::<A>()))
+            .alloc();
+
+        let key = Key::new(t.id, t.generation);
+        let handle = Handle(Arc::new(Guard::new(
+            TypeId::of::<A>(),
+            key,
+            self.ftx.clone(),
+        )));
+
+        let label = label.unwrap_or_else(|| {
+            let key = handle.key();
+            AssetLabel::from(format!(
+                "{}#{}.{}",
+                type_name::<A>(),
+                key.id,
+                key.generation,
+            ))
+        });
+
+        let submit = self.get_submit_fn(handle.key(), label.clone());
+        let job = LoadJob {
+            desc: Box::new(desc),
+            label,
+            loader,
+            submit,
+        };
+
+        self.pool.submit(route, job, priority);
+
+        Ok(handle)
+    }
 
     fn get_submit_fn<A: Asset>(
         &self,
         key: Key<A>,
         label: AssetLabel,
     ) -> SubmitFn {
-        let tx = self.shared.qtx.clone();
+        let tx = self.qtx.clone();
 
         Box::new(move |result| {
             let apply: ApplyFn = Box::new(move |store| {
@@ -227,92 +271,5 @@ impl Registry {
                 type_name: type_name::<A>(),
             });
         })
-    }
-}
-
-type ApplyFn = Box<dyn FnOnce(&mut dyn ErasedStore) + Send>;
-
-struct QueuedAsset {
-    apply: ApplyFn,
-    type_id: TypeId,
-    type_name: &'static str,
-}
-
-struct Shared {
-    allocators: Allocators,
-    ftx: Sender<Freed>,
-    loaders: HashMap<(TypeId, TypeId), Arc<dyn ErasedLoader>>,
-    pool: Pool,
-    qtx: Sender<QueuedAsset>,
-    readers: Readers,
-}
-
-#[derive(Clone)]
-pub struct Requester {
-    get_submit_fn: Box<dyn Fn()
-    shared: Arc<Shared>,
-}
-
-impl Requester {
-    pub fn load<A: Asset, D: Descriptor>(
-        &mut self,
-        mut desc: D,
-        priority: Priority,
-    ) -> Result<Handle<A>, LoadError> {
-        let key = (TypeId::of::<A>(), TypeId::of::<D>());
-        let loader = self
-            .shared
-            .loaders
-            .get(&key)
-            .ok_or(LoadError::UnhandledAsset {
-                asset: type_name::<A>(),
-                desc: type_name::<D>(),
-            })?
-            .clone();
-
-        let label = desc.label();
-        let data = desc.take_external();
-        let label = label.or_else(|| match &data {
-            Some(AssetData::Path(p)) => Some(AssetLabel::from(p.to_string())),
-            _ => None,
-        });
-
-        let route = Route::resolve(data, &self.shared.readers)?;
-
-        let t = self
-            .shared
-            .allocators
-            .get::<A>()
-            .unwrap_or_else(|| panic!("no allocator for {}", type_name::<A>()))
-            .alloc();
-
-        let key = Key::new(t.id, t.generation);
-        let handle = Handle(Arc::new(Guard::new(
-            TypeId::of::<A>(),
-            key,
-            self.shared.ftx.clone(),
-        )));
-
-        let label = label.unwrap_or_else(|| {
-            let key = handle.key();
-            AssetLabel::from(format!(
-                "{}#{}.{}",
-                type_name::<A>(),
-                key.id,
-                key.generation,
-            ))
-        });
-
-        let submit = self.get_submit_fn(handle.key(), label.clone());
-        let job = LoadJob {
-            desc: Box::new(desc),
-            label,
-            loader,
-            submit,
-        };
-
-        self.shared.pool.submit(route, job, priority);
-
-        Ok(handle)
     }
 }
