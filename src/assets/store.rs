@@ -374,6 +374,7 @@ impl Eq for ErasedKey {}
 
 impl Hash for ErasedKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.type_id.hash(state);
         self.id.hash(state);
         self.generation.hash(state);
     }
@@ -381,7 +382,9 @@ impl Hash for ErasedKey {
 
 impl PartialEq for ErasedKey {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.generation == other.generation
+        self.type_id == other.type_id
+            && self.id == other.id
+            && self.generation == other.generation
     }
 }
 
