@@ -12,9 +12,8 @@ pub enum AssetError {
         source: Box<dyn Error + Send + Sync>,
     },
 
-    #[error("{asset} depends on {dependency}, which failed")]
+    #[error("{dependency} failed")]
     DependencyFailed {
-        asset: AssetLabel,
         dependency: AssetLabel,
         #[source]
         source: Arc<AssetError>,
@@ -36,6 +35,9 @@ pub enum AssetError {
         #[source]
         source: io::Error,
     },
+
+    #[error("{dependency} not declared")]
+    UnknownDependency { dependency: AssetLabel },
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -9,14 +9,14 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::assets::{
     Asset, AssetConfig, AssetData, AssetLabel, AssetReader, AssetState,
-    AssetStatus, Descriptor, ErasedLoader, ErasedStore, FileReader, Freed,
+    AssetStatus, Descriptor, ErasedKey, ErasedLoader, ErasedStore, FileReader,
     GameAsset, Guard, Handle, INVARIANT, InitError, Key, LoadError, LoadJob,
     Loader, LoaderCell, Pool, Priority, Readers, Route, Store, Stores,
     SubmitFn, WeakHandle, Workers, catch_panic, ticket::Allocators,
 };
 
 pub struct Registry {
-    frx: Receiver<Freed>,
+    frx: Receiver<ErasedKey>,
     qrx: Receiver<QueuedAsset>,
     shared: Arc<Shared>,
     stores: Stores,
@@ -168,7 +168,7 @@ impl Requester {
 
 struct Shared {
     allocators: Allocators,
-    ftx: Sender<Freed>,
+    ftx: Sender<ErasedKey>,
     loaders: HashMap<(TypeId, TypeId), Arc<dyn ErasedLoader>>,
     pool: Pool,
     qtx: Sender<QueuedAsset>,
@@ -212,16 +212,7 @@ impl Shared {
             key,
             self.ftx.clone(),
         )));
-
-        let label = label.unwrap_or_else(|| {
-            let key = handle.key();
-            AssetLabel::from(format!(
-                "{}#{}.{}",
-                type_name::<A>(),
-                key.id,
-                key.generation,
-            ))
-        });
+        let label = label.unwrap_or_else(|| AssetLabel::from(handle.key()));
 
         let submit = self.get_submit_fn(handle.key(), label.clone());
         let job = LoadJob {

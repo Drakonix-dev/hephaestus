@@ -90,7 +90,7 @@ impl Stores {
 pub(super) trait ErasedStore: Any {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn free(&mut self, freed: Freed);
+    fn free(&mut self, key: ErasedKey);
 }
 
 pub(super) struct Store<A: Asset> {
@@ -114,16 +114,16 @@ impl<A: Asset> Store<A> {
         &mut self.items[id]
     }
 
-    fn free(&mut self, freed: Freed) {
-        let slot = self.ensure(freed.id);
-        if slot.generation <= freed.generation {
-            slot.generation = freed.generation + 1;
+    fn free(&mut self, key: ErasedKey) {
+        let slot = self.ensure(key.id);
+        if slot.generation <= key.generation {
+            slot.generation = key.generation + 1;
             slot.state = None;
         }
 
         self.allocator.release(Ticket {
-            id: freed.id,
-            generation: freed.generation,
+            id: key.id,
+            generation: key.generation,
         })
     }
 
@@ -162,8 +162,8 @@ impl<A: Asset> ErasedStore for Store<A> {
         self
     }
 
-    fn free(&mut self, freed: Freed) {
-        self.free(freed)
+    fn free(&mut self, key: ErasedKey) {
+        self.free(key)
     }
 }
 
@@ -273,13 +273,36 @@ impl<A: Asset> From<&Handle<A>> for WeakHandle<A> {
     }
 }
 
-pub(super) struct Key<T> {
-    pub(super) generation: u64,
-    pub(super) id: usize,
-    _marker: PhantomData<fn() -> T>,
+pub(super) struct Guard<A: Asset> {
+    id: TypeId,
+    pub(super) key: Key<A>,
+    tx: Sender<ErasedKey>,
 }
 
-impl<T> Key<T> {
+impl<A: Asset> Guard<A> {
+    pub(super) fn new(id: TypeId, key: Key<A>, tx: Sender<ErasedKey>) -> Self {
+        Self { id, key, tx }
+    }
+}
+
+impl<A: Asset> Drop for Guard<A> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(ErasedKey {
+            generation: self.key.generation,
+            id: self.key.id,
+            type_id: self.id,
+            type_name: type_name::<A>(),
+        });
+    }
+}
+
+pub(super) struct Key<A: Asset> {
+    pub(super) generation: u64,
+    pub(super) id: usize,
+    _marker: PhantomData<fn() -> A>,
+}
+
+impl<A: Asset> Key<A> {
     pub(super) fn new(id: usize, generation: u64) -> Self {
         Self {
             id,
@@ -287,59 +310,79 @@ impl<T> Key<T> {
             _marker: PhantomData,
         }
     }
+
+    pub(super) fn erased(&self) -> ErasedKey {
+        ErasedKey {
+            generation: self.generation,
+            id: self.id,
+            type_id: TypeId::of::<A>(),
+            type_name: type_name::<A>(),
+        }
+    }
 }
 
-impl<T> Clone for Key<T> {
+impl<A: Asset> Clone for Key<A> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Key<T> {}
+impl<A: Asset> Copy for Key<A> {}
 
-impl<T> Eq for Key<T> {}
+impl<A: Asset> Eq for Key<A> {}
 
-impl<T> Hash for Key<T> {
+impl<A: Asset> Hash for Key<A> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.id.hash(state);
         self.generation.hash(state);
     }
 }
 
-impl<T> PartialEq for Key<T> {
+impl<A: Asset> PartialEq for Key<A> {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id && self.generation == other.generation
     }
 }
 
-pub(super) struct Guard<T> {
-    id: TypeId,
-    pub(super) key: Key<T>,
-    tx: Sender<Freed>,
-}
-
-impl<T> Guard<T> {
-    pub(super) fn new(id: TypeId, key: Key<T>, tx: Sender<Freed>) -> Self {
-        Self { id, key, tx }
+impl<A: Asset> From<Key<A>> for AssetLabel {
+    fn from(key: Key<A>) -> Self {
+        AssetLabel::from(format!(
+            "{}#{}.{}",
+            type_name::<A>(),
+            key.id,
+            key.generation,
+        ))
     }
 }
 
-impl<T> Drop for Guard<T> {
-    fn drop(&mut self) {
-        let _ = self.tx.send(Freed {
-            type_id: self.id,
-            type_name: type_name::<T>(),
-            id: self.key.id,
-            generation: self.key.generation,
-        });
-    }
-}
-
-pub(super) struct Freed {
+pub(super) struct ErasedKey {
+    pub(super) generation: u64,
+    pub(super) id: usize,
     pub(super) type_id: TypeId,
     pub(super) type_name: &'static str,
-    pub(super) id: usize,
-    pub(super) generation: u64,
+}
+
+impl Clone for ErasedKey {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Copy for ErasedKey {}
+
+impl Eq for ErasedKey {}
+
+impl Hash for ErasedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.generation.hash(state);
+    }
+}
+
+impl PartialEq for ErasedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.generation == other.generation
+    }
 }
 
 #[cfg(test)]
@@ -374,12 +417,12 @@ mod tests {
         Key::new(t.id, t.generation)
     }
 
-    fn freed<A: Asset>(k: &Key<A>) -> Freed {
-        Freed {
-            type_id: TypeId::of::<A>(),
-            type_name: type_name::<A>(),
+    fn freed<A: Asset>(k: &Key<A>) -> ErasedKey {
+        ErasedKey {
             id: k.id,
             generation: k.generation,
+            type_id: TypeId::of::<A>(),
+            type_name: type_name::<A>(),
         }
     }
 

@@ -1,18 +1,18 @@
 use core::fmt;
 use std::{
-    any::{Any, TypeId},
-    borrow::Cow,
-    error::Error,
-    marker::PhantomData,
-    sync::Arc,
+    any::Any, borrow::Cow, collections::HashMap, error::Error,
+    marker::PhantomData, sync::Arc,
 };
 
 use bytes::Bytes;
 
-use crate::assets::{Asset, AssetError, AssetLabel, INVARIANT, WeakHandle};
+use crate::assets::{
+    Asset, AssetError, AssetLabel, AssetState, ErasedKey, GameAsset, INVARIANT,
+    WeakHandle,
+};
 
 pub(super) type BuildFn =
-    Box<dyn FnOnce() -> Result<Box<dyn Any>, AssetError> + Send>;
+    Box<dyn FnOnce(&Fetch) -> Result<Box<dyn Any>, AssetError> + Send>;
 
 pub(super) trait ErasedLoader: Send + Sync + 'static {
     fn parse(
@@ -20,6 +20,7 @@ pub(super) trait ErasedLoader: Send + Sync + 'static {
         desc: Box<dyn Any + Send>,
         label: AssetLabel,
         bytes: Option<Bytes>,
+        deps: &mut Deps,
     ) -> Result<BuildFn, AssetError>;
 }
 
@@ -32,11 +33,13 @@ pub trait Loader<A: Asset>: Send + Sync + 'static {
         &self,
         desc: &Self::Desc,
         parsed: Self::Parsed,
+        fetch: &Fetch,
     ) -> Result<A::Built, Self::Error>;
     fn parse(
         &self,
         desc: &Self::Desc,
         bytes: Option<Bytes>,
+        deps: &mut Deps,
     ) -> Result<Self::Parsed, Self::Error>;
 }
 
@@ -58,19 +61,19 @@ where
         desc: Box<dyn Any + Send>,
         label: AssetLabel,
         bytes: Option<Bytes>,
+        deps: &mut Deps,
     ) -> Result<BuildFn, AssetError> {
         let desc = desc.downcast::<L::Desc>().expect(INVARIANT);
-        let parsed =
-            self.0
-                .parse(&desc, bytes)
-                .map_err(|source| AssetError::Parse {
-                    asset: label.clone(),
-                    source: Box::new(source),
-                })?;
+        let parsed = self.0.parse(&desc, bytes, deps).map_err(|source| {
+            AssetError::Parse {
+                asset: label.clone(),
+                source: Box::new(source),
+            }
+        })?;
 
-        Ok(Box::new(move || {
+        Ok(Box::new(move |fetch| {
             self.0
-                .build(&desc, parsed)
+                .build(&desc, parsed, fetch)
                 .map(|b| -> Box<dyn Any> { Box::new(b) })
                 .map_err(|source| AssetError::Build {
                     asset: label,
@@ -113,54 +116,108 @@ pub enum AssetData {
 }
 
 pub trait Descriptor: Send + 'static {
-    fn take_external(&mut self) -> Option<AssetData> {
-        None
-    }
+    fn deps(&self, _deps: &mut Deps) {}
 
     fn label(&self) -> Option<AssetLabel> {
         None
     }
-}
 
-pub struct Deps {
-    keys: Vec<(ErasedKey, DepKind)>,
-}
-
-impl Deps {
-    pub(super) fn new() -> Self {
-        Self { keys: Vec::new() }
-    }
-
-    pub fn optional<A: Asset>(&mut self, h: impl Into<WeakHandle<A>>) {
-        self.keys
-            .push((ErasedKey::new(h, TypeId::of::<A>()), DepKind::Optional))
-    }
-
-    pub fn require<A: Asset>(&mut self, h: impl Into<WeakHandle<A>>) {
-        self.keys
-            .push((ErasedKey::new(h, TypeId::of::<A>()), DepKind::Required))
+    fn take_external(&mut self) -> Option<AssetData> {
+        None
     }
 }
 
-pub(super) enum DepKind {
+pub enum DepKind {
     Optional,
     Required,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct ErasedKey {
-    pub(super) id: usize,
-    pub(super) generation: u64,
-    pub(super) type_id: TypeId,
+pub struct Deps {
+    deps: HashMap<ErasedKey, DepKind>,
 }
 
-impl ErasedKey {
-    fn new<A: Asset>(h: impl Into<WeakHandle<A>>, id: TypeId) -> Self {
-        let key = h.into().key();
+impl Deps {
+    pub(super) fn new() -> Self {
         Self {
-            id: key.id,
-            generation: key.generation,
-            type_id: id,
+            deps: HashMap::new(),
+        }
+    }
+
+    pub fn optional<A: Asset>(&mut self, handle: impl Into<WeakHandle<A>>) {
+        self.deps
+            .insert(handle.into().key().erased(), DepKind::Optional);
+    }
+
+    pub fn require<A: Asset>(&mut self, handle: impl Into<WeakHandle<A>>) {
+        self.deps
+            .insert(handle.into().key().erased(), DepKind::Required);
+    }
+}
+
+pub struct Fetch<'a> {
+    optional: HashMap<ErasedKey, Box<&'a dyn Any>>,
+    required: HashMap<ErasedKey, Box<&'a dyn Any>>,
+}
+
+impl<'a> Fetch<'a> {
+    pub fn get<A: GameAsset>(
+        &self,
+        handle: impl Into<WeakHandle<A>>,
+    ) -> Result<&A::Built, AssetError> {
+        self.get_built(handle)
+    }
+
+    pub fn get_optional<A: GameAsset>(
+        &self,
+        handle: impl Into<WeakHandle<A>>,
+    ) -> Result<Option<&A::Built>, AssetError> {
+        self.get_built_optional(handle)
+    }
+
+    // ------------------------------------------------------------------------
+
+    pub(crate) fn get_built<A: Asset>(
+        &self,
+        handle: impl Into<WeakHandle<A>>,
+    ) -> Result<&A::Built, AssetError> {
+        let key = handle.into().key();
+        let state = self
+            .required
+            .get(&key.erased())
+            .ok_or_else(|| AssetError::UnknownDependency {
+                dependency: AssetLabel::from(key),
+            })?
+            .downcast_ref::<AssetState<A::Built>>()
+            .expect(INVARIANT);
+
+        if let AssetState::Ready(built) = state {
+            Ok(built)
+        } else {
+            panic!("required asset invariant violated")
+        }
+    }
+
+    pub(crate) fn get_built_optional<A: Asset>(
+        &self,
+        handle: impl Into<WeakHandle<A>>,
+    ) -> Result<Option<&A::Built>, AssetError> {
+        let key = handle.into().key();
+        let state = self
+            .optional
+            .get(&key.erased())
+            .ok_or_else(|| AssetError::UnknownDependency {
+                dependency: AssetLabel::from(key),
+            })?
+            .downcast_ref::<AssetState<A::Built>>()
+            .expect(INVARIANT);
+
+        match state {
+            AssetState::Failed(err) => Err(AssetError::DependencyFailed {
+                dependency: AssetLabel::from(key),
+                source: err.clone(),
+            }),
+            AssetState::Pending => Ok(None),
+            AssetState::Ready(built) => Ok(Some(built)),
         }
     }
 }
