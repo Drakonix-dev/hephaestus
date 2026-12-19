@@ -7,12 +7,13 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::assets::LoadJob;
 use crate::assets::{
     Asset, AssetConfig, AssetData, AssetError, AssetLabel, AssetReader,
     AssetState, AssetStatus, BuildFn, Deps, Descriptor, ErasedKey,
     ErasedLoader, Fetch, FileReader, GameAsset, Guard, Handle, INVARIANT,
-    InitError, Key, LoadError, LoadJob, Loader, LoaderCell, Pool, Priority,
-    Readers, Route, Store, Stores, SubmitFn, WeakHandle, Workers, catch_panic,
+    InitError, Key, LoadError, Loader, LoaderCell, Pool, Priority, Readers,
+    Route, Store, Stores, SubmitFn, WeakHandle, Workers, catch_panic,
     ticket::Allocators,
 };
 
