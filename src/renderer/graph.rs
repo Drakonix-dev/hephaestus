@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-// RenderPhase defines a phase of rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RenderPhase {
     pub domain: RenderDomain,
@@ -43,7 +42,6 @@ impl PartialOrd for RenderPhase {
     }
 }
 
-// RenderDomain defines the different domains of rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderDomain {
     UI,
@@ -52,7 +50,6 @@ pub enum RenderDomain {
     Other(u32),
 }
 
-// SubPhase defines the different sub-phases of rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubPhase {
     Opaque,
@@ -81,13 +78,21 @@ impl RenderGraph {
         self.add_dependency(after, phase)
     }
 
-    pub fn add_before(mut self, phase: RenderPhase, before: RenderPhase) -> Self {
+    pub fn add_before(
+        mut self,
+        phase: RenderPhase,
+        before: RenderPhase,
+    ) -> Self {
         self.nodes.insert(phase);
         self.edges.entry(phase).or_default();
         self.add_dependency(phase, before)
     }
 
-    pub fn add_dependency(mut self, before: RenderPhase, after: RenderPhase) -> Self {
+    pub fn add_dependency(
+        mut self,
+        before: RenderPhase,
+        after: RenderPhase,
+    ) -> Self {
         assert!(
             self.nodes.contains(&before) && self.nodes.contains(&after),
             "Phases must exist"
@@ -222,7 +227,8 @@ mod tests {
             .unwrap();
 
         let ui_idx = order.iter().position(|p| p == &UI).unwrap();
-        let world_idx = order.iter().position(|p| p == &WORLD3D_OPAQUE).unwrap();
+        let world_idx =
+            order.iter().position(|p| p == &WORLD3D_OPAQUE).unwrap();
         assert!(
             world_idx < ui_idx,
             "expected {WORLD3D_OPAQUE:?} before {UI:?}, got {order:?}"
@@ -238,7 +244,8 @@ mod tests {
             .unwrap();
 
         let ui_idx = order.iter().position(|p| p == &UI).unwrap();
-        let world_idx = order.iter().position(|p| p == &WORLD3D_OPAQUE).unwrap();
+        let world_idx =
+            order.iter().position(|p| p == &WORLD3D_OPAQUE).unwrap();
         assert!(
             world_idx < ui_idx,
             "expected {WORLD3D_OPAQUE:?} before {UI:?}, got {order:?}"

@@ -10,14 +10,19 @@ use winit::{
 
 use crate::{
     Application, ApplicationContext, ApplicationInstance, EngineError,
-    commands::{EngineCommand, EngineCommandReader, EngineCommandWriter, engine_command_channel},
+    assets::Registry as AssetRegistry,
+    commands::{
+        EngineCommand, EngineCommandReader, EngineCommandWriter,
+        engine_command_channel,
+    },
     config::{EngineConfig, RuntimeConfig, WindowMode},
     diagnostics::diag,
     events::{self, EventBus},
     platform::{HasViewport, PlatformError},
     renderer::{
-        FrameError, RenderError, RenderGraph, Renderer, RendererHandle, Viewport,
-        backend::wgpu::Renderer as WgpuRenderer, render_queue_channel,
+        FrameError, RenderError, RenderGraph, Renderer, RendererHandle,
+        Viewport, backend::wgpu::Renderer as WgpuRenderer,
+        render_queue_channel,
     },
 };
 
@@ -53,6 +58,7 @@ struct AppState<A: Application> {
 
 struct AppHandler<I: ApplicationInstance> {
     accumulator: time::Duration,
+    assets: AssetRegistry,
     cfg: RuntimeConfig,
     instance: I,
     last_frame: time::Instant,
@@ -75,10 +81,16 @@ impl<A: Application> AppState<A> {
         }
     }
 
-    fn init_handler(&mut self, event_loop: &ActiveEventLoop) -> Result<(), EngineError> {
-        let mut attrs = Window::default_attributes().with_title(self.cfg.window_title.clone());
+    fn init_handler(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), EngineError> {
+        let mut attrs = Window::default_attributes()
+            .with_title(self.cfg.window_title.clone());
         if self.cfg.window_mode == WindowMode::BorderlessFullscreen {
-            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
+            attrs = attrs.with_fullscreen(Some(
+                winit::window::Fullscreen::Borderless(None),
+            ))
         }
 
         let window = match event_loop.create_window(attrs) {
@@ -89,20 +101,27 @@ impl<A: Application> AppState<A> {
         let (writer, reader) = render_queue_channel();
         let mut renderer_handle = RendererHandle::new(writer);
 
-        let backend = pollster::block_on(WgpuRenderer::new(&self.cfg, window))?;
+        let mut assets = AssetRegistry::new(&self.cfg.assets)?;
+        let backend = pollster::block_on(WgpuRenderer::new(
+            &self.cfg,
+            window,
+            &mut assets,
+        ))?;
         let renderer = Renderer::new(backend, &self.graph, reader)?;
 
         let runtime_config = RuntimeConfig::from(&self.cfg);
-        let instance = self.app.create(&ApplicationContext::new(
-            &self.engine_writer,
-            &runtime_config,
-            &mut self.events,
-            &mut renderer_handle,
-            &renderer.viewport(),
-        ));
+        let instance = self.app.create(&ApplicationContext {
+            assets: &mut assets,
+            commands: &self.engine_writer,
+            config: &runtime_config,
+            events: &mut self.events,
+            renderer: &mut renderer_handle,
+            viewport: &renderer.viewport(),
+        });
 
         self.handler = Some(AppHandler {
             accumulator: time::Duration::from_nanos(0),
+            assets,
             cfg: runtime_config,
             instance,
             last_frame: time::Instant::now(),
@@ -118,16 +137,18 @@ impl<A: Application> AppState<A> {
             return;
         };
 
-        let _frame = tracing::info_span!(target: diag::FRAME, "frame").entered();
+        let _frame =
+            tracing::info_span!(target: diag::FRAME, "frame").entered();
 
         let viewport = handler.renderer.viewport();
-        let ctx = ApplicationContext::new(
-            &self.engine_writer,
-            &handler.cfg,
-            &mut self.events,
-            &mut handler.renderer_handle,
-            &viewport,
-        );
+        let ctx = ApplicationContext {
+            assets: &mut handler.assets,
+            commands: &self.engine_writer,
+            config: &handler.cfg,
+            events: &mut self.events,
+            renderer: &mut handler.renderer_handle,
+            viewport: &viewport,
+        };
 
         let current_frame = time::Instant::now();
         handler.accumulator += current_frame.duration_since(handler.last_frame);
@@ -146,8 +167,12 @@ impl<A: Application> AppState<A> {
         let alpha = if handler.accumulator.is_zero() {
             0.0
         } else {
-            handler.accumulator.as_secs_f32() / handler.cfg.tick_freq.as_secs_f32()
+            handler.accumulator.as_secs_f32()
+                / handler.cfg.tick_freq.as_secs_f32()
         };
+
+        // handler.assets.process_queued_assets(&mut self.events);
+        handler.assets.process_queued_assets();
 
         let prepared = match handler
             .renderer
@@ -163,8 +188,9 @@ impl<A: Application> AppState<A> {
 
         let mut res = handler.renderer.submit(&prepared);
 
-        if let Err(RenderError::Frame(FrameError::SwapchainLost | FrameError::OutdatedSurface)) =
-            &res
+        if let Err(RenderError::Frame(
+            FrameError::SwapchainLost | FrameError::OutdatedSurface,
+        )) = &res
         {
             tracing::warn!(
                 target: diag::FRAME,
@@ -207,7 +233,8 @@ impl<A: Application> ApplicationHandler for AppState<A> {
                     dirty = true;
                 }
                 EngineCommand::SetTickFreq(freq) => {
-                    self.cfg.tick_freq = freq.max(time::Duration::from_nanos(1));
+                    self.cfg.tick_freq =
+                        freq.max(time::Duration::from_nanos(1));
                     dirty = true;
                 }
                 EngineCommand::SetWindowMode(mode) => {
@@ -226,13 +253,19 @@ impl<A: Application> ApplicationHandler for AppState<A> {
         };
 
         handler.cfg = RuntimeConfig::from(&self.cfg);
-        handler
-            .renderer
-            .set_fullscreen(handler.cfg.window_mode == WindowMode::BorderlessFullscreen);
+        handler.renderer.set_fullscreen(
+            handler.cfg.window_mode == WindowMode::BorderlessFullscreen,
+        );
         handler.renderer.set_present_mode(handler.cfg.present_mode);
     }
 
-    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, _: DeviceEvent) {}
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        _: DeviceId,
+        _: DeviceEvent,
+    ) {
+    }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.events.publish(events::Exiting);
@@ -241,6 +274,7 @@ impl<A: Application> ApplicationHandler for AppState<A> {
             return;
         };
 
+        handler.assets.close();
         handler.instance.quit();
         handler.renderer.shutdown();
     }
@@ -265,10 +299,19 @@ impl<A: Application> ApplicationHandler for AppState<A> {
         self.events.publish(events::Suspended);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _: WindowId,
+        event: WindowEvent,
+    ) {
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
-            WindowEvent::Focused(focused) => self.events.publish(events::WindowFocused { focused }),
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                event_loop.exit()
+            }
+            WindowEvent::Focused(focused) => {
+                self.events.publish(events::WindowFocused { focused })
+            }
             WindowEvent::Occluded(occluded) => {
                 self.events.publish(events::WindowOccluded { occluded })
             }
@@ -302,7 +345,8 @@ impl HasViewport for Window {
     }
 
     fn set_fullscreen_enabled(&self, enabled: bool) {
-        let fullscreen = enabled.then_some(winit::window::Fullscreen::Borderless(None));
+        let fullscreen =
+            enabled.then_some(winit::window::Fullscreen::Borderless(None));
         self.set_fullscreen(fullscreen);
     }
 }

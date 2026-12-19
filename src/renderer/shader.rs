@@ -1,13 +1,19 @@
-use std::{num::NonZeroU64, path::PathBuf};
+use std::num::NonZeroU64;
 
-use crate::handles::define_handle;
+use crate::assets::{Asset, AssetData, Descriptor};
 
-// ShaderHandle defines a handle for a specific shader.
-define_handle!(ShaderHandle);
+pub struct Shader;
+impl Asset for Shader {}
 
 pub struct ShaderDefinition {
     pub layout: BindGroupLayout,
-    pub source: PathBuf,
+    pub source: Option<AssetData>,
+}
+
+impl Descriptor for ShaderDefinition {
+    fn take_external(&mut self) -> Option<AssetData> {
+        self.source.take()
+    }
 }
 
 pub struct BindGroupLayout {
